@@ -99,8 +99,8 @@ let
     OutputType = type table [Section = text, Field = nullable text, Result = text, Content_ID = nullable text,
         SQL_Value = nullable text, Snowflake_Value = nullable text, SQL_Count = nullable number,
         Snowflake_Count = nullable number, Compared_IDs = nullable number, Differences = nullable number],
-    CountRow = (section as text, field as nullable text, result as text, left as nullable number, right as nullable number) as list =>
-        {section, field, result, null, null, null, left, right, null, null},
+    CountRow = (sectionName as text, field as nullable text, result as text, left as nullable number, right as nullable number) as list =>
+        {sectionName, field, result, null, null, null, left, right, null, null},
     Summaries = {
         CountRow("Summary", null, "Export rows", Table.RowCount(Sql), Table.RowCount(Sf)),
         CountRow("Summary", null, "Required headers found (of " & Text.From(List.Count(Map)) & ")",

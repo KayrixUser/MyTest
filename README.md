@@ -1,243 +1,161 @@
-SELECT j.name AS job_name, s.step_id, s.step_name, s.command,
-       NULLIF(s.last_run_date, 0) AS last_run_yyyymmdd,
-       CASE WHEN s.last_run_date > 0 THEN s.last_run_time END AS last_run_hhmmss,
-       CASE WHEN s.last_run_date > 0 THEN s.last_run_outcome END AS last_outcome
-FROM msdb.dbo.sysjobs AS j
-JOIN msdb.dbo.sysjobsteps AS s ON s.job_id = j.job_id
-WHERE j.name IN (N'C2S IRAMP Resend',
-                 N'C2S Monthly IRAMP Notifications',
-                 N'CS2 InitialNotifications')
-ORDER BY j.name, s.step_id;
+let
+    // Edit these two paths in Excel. Use complete production CSV exports with headers.
+    SqlFile = "C:\Exports\SQL AuthorizationPackage.csv",
+    SnowflakeFile = "C:\Exports\Snowflake AuthorizationPackage.csv",
+    SqlDelimiter = ",",
+    SnowflakeDelimiter = ",",
+    SqlEncoding = 65001,
+    SnowflakeEncoding = 65001,
 
+    // Parse CSV records before comparing values. Quoted commas and line breaks stay in the field.
+    ReadCsv = (path as text, source as text, delimiter as text, defaultEncoding as number) as table =>
+        let
+            bytes = Binary.Buffer(File.Contents(path)),
+            prefix = Binary.ToText(Binary.Range(bytes, 0, List.Min({3, Binary.Length(bytes)})), BinaryEncoding.Hex),
+            bom = if Text.StartsWith(prefix, "EFBBBF", Comparer.OrdinalIgnoreCase) then {3, 65001}
+                else if Text.StartsWith(prefix, "FFFE", Comparer.OrdinalIgnoreCase) then {2, 1200}
+                else if Text.StartsWith(prefix, "FEFF", Comparer.OrdinalIgnoreCase) then {2, 1201}
+                else {0, defaultEncoding},
+            payload = Binary.Buffer(Binary.Range(bytes, bom{0})),
+            decoded = Text.FromBinary(payload, bom{1}),
+            checked = if Text.ToBinary(decoded, bom{1}, false) = payload then payload
+                else error (source & ": the selected encoding changes the file bytes. Check the export encoding."),
+            lines = Lines.FromBinary(checked, [
+                QuoteStyle = QuoteStyle.Csv, CsvStyle = CsvStyle.QuoteAfterDelimiter,
+                Delimiter = delimiter, Encoding = bom{1}]),
+            // Ignore trailing empty lines. A record made up of delimiters is still a data row.
+            records = List.Buffer(List.RemoveLastN(lines, each _ = "")),
+            split = Splitter.SplitTextByDelimiter(delimiter, QuoteStyle.Csv, CsvStyle.QuoteAfterDelimiter),
+            headers = if List.IsEmpty(records) then error (source & ": empty file.")
+                else List.Transform(split(records{0}), each Text.Upper(Text.Trim(_), "en-US")),
+            width = List.Count(headers),
+            names = if width < 2 or List.Contains(headers, "") or List.Count(List.Distinct(headers)) <> width
+                then error (source & ": check delimiter, encoding and header row. Headers must be nonblank and unique.")
+                else headers,
+            data = List.Buffer(List.Skip(records)),
+            rows = List.Transform(List.Positions(data), (i) =>
+                let cells = split(data{i})
+                in if List.Count(cells) = width then cells
+                   else error (source & ": CSV record " & Text.From(i + 2) & " has " &
+                       Text.From(List.Count(cells)) & " fields; header has " & Text.From(width) & ".")),
+            parsed = Table.FromRows(rows, names)
+        in
+            Table.Buffer(parsed),
 
-sf
+    // The 68 required fields come from the production field map. Role suffixes follow one rule.
+    PackageFields = {
+        "CONTENT_ID", "LAST_UPDATED", "SAP_ID", "AUTHORIZATION_PACKAGE_NAME", "ACRONYM",
+        "OPERATIONAL_STATUS", "INFORMATION_CLASSIFICATION", "ATOIATO_DATE", "ATOIATO_EXPIRATION_DATE",
+        "CONNECTIVITY", "PACKAGE_ACRONYM", "_COMPLIANT", "HRC_RELATED_PACKAGE_ACRONYMS",
+        "SAP_ID_RTN", "COUNT_OF_CONTROLS_WITH_OPEN_POAMS", "ENTITY", "BUSINESS", "CONFIRMEDINARCHER",
+        "COUNT_OF_CONTROLS", "BASELINE_RECOMMENDATION", "CONTROL_SET_VERSION_NUMBER", "STUB_ENTRY_RTN",
+        "SAP_INACTIVE", "IN_CONTINUOUS_MONITORING", "AUTHORIZATION_PACKAGE_SOURCE", "FIRST_PUBLISHED"
+    },
+    RoleFields = {
+        "INFORMATION_OWNER_IO", "INFORMATION_SYSTEM_OWNER_ISO", "SENIOR_INFORMATION_SYSTEMS_SECURITY_OFFICER_SISSO",
+        "AUTHORIZING_OFFICIAL_AO", "INFORMATION_SYSTEM_SECURITY_OFFICER_ISSO", "SECURITY_CONTROL_ASSESSOR_SCA",
+        "AUTHORIZING_OFFICIAL_DESIGNATED_REPRESENTATIVE_AODR", "ADDITIONAL_VISIBILITY",
+        "ALTERNATE_INFORMATION_SYSTEM_OWNER_ISO", "ALTERNATE_SECURITY_CONTROL_ASSESSOR_SCA",
+        "ALTERNATE_INFORMATION_SYSTEM_SECURITY_OFFICER_ISSO", "ALTERNATE_SYSTEM_ADMINISTRATOR_SA",
+        "INFORMATION_SYSTEM_SECURITY_MANAGER_ISSM", "SYSTEM_ADMINISTRATOR_SA"
+    },
+    Prefix = "ARCHER_CONTENT_AUTHORIZATION_PACKAGE_",
+    Aliases = [CONTENT_ID = Prefix & "CONTENT_ID", LAST_UPDATED = Prefix & "LAST_UPDATED",
+        FIRST_PUBLISHED = Prefix & "FIRST_PUBLISHED", CONFIRMEDINARCHER = Prefix & "CONFIRMED_IN_ARCHER",
+        _COMPLIANT = "PCT_COMPLIANT", BUSINESS = "BUSINESS_NAME", ENTITY = "ENTITY_NAME"],
+    Map = List.Buffer(List.Transform(PackageFields, (f) => [Sql = f, Sf = Record.FieldOrDefault(Aliases, f, f)]) &
+        List.Combine(List.Transform(RoleFields, (f) => {
+            [Sql = f, Sf = f], [Sql = f & "_NAME", Sf = f & "_NAME_ONLY"], [Sql = f & "_UID", Sf = f & "_ID_ONLY"]}))),
 
-WITH expected AS (
-    SELECT column1 AS pos, column2 AS sql_field, column3 AS snowflake_field
-    FROM VALUES
-        (1, 'Content_ID', 'ARCHER_CONTENT_AUTHORIZATION_PACKAGE_CONTENT_ID'),
-        (2, 'Last_Updated', 'ARCHER_CONTENT_AUTHORIZATION_PACKAGE_LAST_UPDATED'),
-        (3, 'SAP_ID', 'SAP_ID'),
-        (4, 'Authorization_Package_Name', 'AUTHORIZATION_PACKAGE_NAME'),
-        (5, 'Acronym', 'ACRONYM'),
-        (6, 'Operational_Status', 'OPERATIONAL_STATUS'),
-        (7, 'Information_Classification', 'INFORMATION_CLASSIFICATION'),
-        (8, 'ATOIATO_Date', 'ATOIATO_DATE'),
-        (9, 'ATOIATO_Expiration_Date', 'ATOIATO_EXPIRATION_DATE'),
-        (10, 'Connectivity', 'CONNECTIVITY'),
-        (11, 'Information_Owner_IO', 'INFORMATION_OWNER_IO'),
-        (12, 'Information_System_Owner_ISO', 'INFORMATION_SYSTEM_OWNER_ISO'),
-        (13, 'Senior_Information_Systems_Security_Officer_SISSO', 'SENIOR_INFORMATION_SYSTEMS_SECURITY_OFFICER_SISSO'),
-        (14, 'Authorizing_Official_AO', 'AUTHORIZING_OFFICIAL_AO'),
-        (15, 'Information_System_Security_Officer_ISSO', 'INFORMATION_SYSTEM_SECURITY_OFFICER_ISSO'),
-        (16, 'Security_Control_Assessor_SCA', 'SECURITY_CONTROL_ASSESSOR_SCA'),
-        (17, 'Authorizing_Official_Designated_Representative_AODR', 'AUTHORIZING_OFFICIAL_DESIGNATED_REPRESENTATIVE_AODR'),
-        (18, 'Package_Acronym', 'PACKAGE_ACRONYM'),
-        (19, '_Compliant', 'PCT_COMPLIANT'),
-        (20, 'HRC_Related_Package_Acronyms', 'HRC_RELATED_PACKAGE_ACRONYMS'),
-        (21, 'SAP_ID_RTN', 'SAP_ID_RTN'),
-        (22, 'Count_of_Controls_with_Open_POAMs', 'COUNT_OF_CONTROLS_WITH_OPEN_POAMS'),
-        (23, 'Additional_Visibility', 'ADDITIONAL_VISIBILITY'),
-        (24, 'Alternate_Information_System_Owner_ISO', 'ALTERNATE_INFORMATION_SYSTEM_OWNER_ISO'),
-        (25, 'Alternate_Security_Control_Assessor_SCA', 'ALTERNATE_SECURITY_CONTROL_ASSESSOR_SCA'),
-        (26, 'Alternate_Information_System_Security_Officer_ISSO', 'ALTERNATE_INFORMATION_SYSTEM_SECURITY_OFFICER_ISSO'),
-        (27, 'Alternate_System_Administrator_SA', 'ALTERNATE_SYSTEM_ADMINISTRATOR_SA'),
-        (28, 'Information_System_Security_Manager_ISSM', 'INFORMATION_SYSTEM_SECURITY_MANAGER_ISSM'),
-        (29, 'System_Administrator_SA', 'SYSTEM_ADMINISTRATOR_SA'),
-        (30, 'Entity', 'ENTITY_NAME'),
-        (31, 'Business', 'BUSINESS_NAME'),
-        (32, 'Information_Owner_IO_Name', 'INFORMATION_OWNER_IO_NAME_ONLY'),
-        (33, 'Information_Owner_IO_UID', 'INFORMATION_OWNER_IO_ID_ONLY'),
-        (34, 'Information_System_Owner_ISO_Name', 'INFORMATION_SYSTEM_OWNER_ISO_NAME_ONLY'),
-        (35, 'Information_System_Owner_ISO_UID', 'INFORMATION_SYSTEM_OWNER_ISO_ID_ONLY'),
-        (36, 'Senior_Information_Systems_Security_Officer_SISSO_Name', 'SENIOR_INFORMATION_SYSTEMS_SECURITY_OFFICER_SISSO_NAME_ONLY'),
-        (37, 'Senior_Information_Systems_Security_Officer_SISSO_UID', 'SENIOR_INFORMATION_SYSTEMS_SECURITY_OFFICER_SISSO_ID_ONLY'),
-        (38, 'Authorizing_Official_AO_Name', 'AUTHORIZING_OFFICIAL_AO_NAME_ONLY'),
-        (39, 'Authorizing_Official_AO_UID', 'AUTHORIZING_OFFICIAL_AO_ID_ONLY'),
-        (40, 'Information_System_Security_Officer_ISSO_Name', 'INFORMATION_SYSTEM_SECURITY_OFFICER_ISSO_NAME_ONLY'),
-        (41, 'Information_System_Security_Officer_ISSO_UID', 'INFORMATION_SYSTEM_SECURITY_OFFICER_ISSO_ID_ONLY'),
-        (42, 'Security_Control_Assessor_SCA_Name', 'SECURITY_CONTROL_ASSESSOR_SCA_NAME_ONLY'),
-        (43, 'Security_Control_Assessor_SCA_UID', 'SECURITY_CONTROL_ASSESSOR_SCA_ID_ONLY'),
-        (44, 'Authorizing_Official_Designated_Representative_AODR_Name', 'AUTHORIZING_OFFICIAL_DESIGNATED_REPRESENTATIVE_AODR_NAME_ONLY'),
-        (45, 'Authorizing_Official_Designated_Representative_AODR_UID', 'AUTHORIZING_OFFICIAL_DESIGNATED_REPRESENTATIVE_AODR_ID_ONLY'),
-        (46, 'Additional_Visibility_Name', 'ADDITIONAL_VISIBILITY_NAME_ONLY'),
-        (47, 'Additional_Visibility_UID', 'ADDITIONAL_VISIBILITY_ID_ONLY'),
-        (48, 'Alternate_Information_System_Owner_ISO_Name', 'ALTERNATE_INFORMATION_SYSTEM_OWNER_ISO_NAME_ONLY'),
-        (49, 'Alternate_Information_System_Owner_ISO_UID', 'ALTERNATE_INFORMATION_SYSTEM_OWNER_ISO_ID_ONLY'),
-        (50, 'Alternate_Security_Control_Assessor_SCA_Name', 'ALTERNATE_SECURITY_CONTROL_ASSESSOR_SCA_NAME_ONLY'),
-        (51, 'Alternate_Security_Control_Assessor_SCA_UID', 'ALTERNATE_SECURITY_CONTROL_ASSESSOR_SCA_ID_ONLY'),
-        (52, 'Alternate_Information_System_Security_Officer_ISSO_Name', 'ALTERNATE_INFORMATION_SYSTEM_SECURITY_OFFICER_ISSO_NAME_ONLY'),
-        (53, 'Alternate_Information_System_Security_Officer_ISSO_UID', 'ALTERNATE_INFORMATION_SYSTEM_SECURITY_OFFICER_ISSO_ID_ONLY'),
-        (54, 'Alternate_System_Administrator_SA_Name', 'ALTERNATE_SYSTEM_ADMINISTRATOR_SA_NAME_ONLY'),
-        (55, 'Alternate_System_Administrator_SA_UID', 'ALTERNATE_SYSTEM_ADMINISTRATOR_SA_ID_ONLY'),
-        (56, 'Information_System_Security_Manager_ISSM_Name', 'INFORMATION_SYSTEM_SECURITY_MANAGER_ISSM_NAME_ONLY'),
-        (57, 'Information_System_Security_Manager_ISSM_UID', 'INFORMATION_SYSTEM_SECURITY_MANAGER_ISSM_ID_ONLY'),
-        (58, 'System_Administrator_SA_Name', 'SYSTEM_ADMINISTRATOR_SA_NAME_ONLY'),
-        (59, 'System_Administrator_SA_UID', 'SYSTEM_ADMINISTRATOR_SA_ID_ONLY'),
-        (60, 'ConfirmedInArcher', 'ARCHER_CONTENT_AUTHORIZATION_PACKAGE_CONFIRMED_IN_ARCHER'),
-        (61, 'Count_of_Controls', 'COUNT_OF_CONTROLS'),
-        (62, 'Baseline_Recommendation', 'BASELINE_RECOMMENDATION'),
-        (63, 'Control_Set_Version_Number', 'CONTROL_SET_VERSION_NUMBER'),
-        (64, 'Stub_Entry_RTN', 'STUB_ENTRY_RTN'),
-        (65, 'SAP_Inactive', 'SAP_INACTIVE'),
-        (66, 'In_Continuous_Monitoring', 'IN_CONTINUOUS_MONITORING'),
-        (67, 'Authorization_Package_Source', 'AUTHORIZATION_PACKAGE_SOURCE'),
-        (68, 'First_Published', 'ARCHER_CONTENT_AUTHORIZATION_PACKAGE_FIRST_PUBLISHED')
-), actual AS (
-    SELECT COLUMN_NAME AS actual_column, DATA_TYPE AS native_type
-    FROM RTX_ENTERPRISESERVICES.INFORMATION_SCHEMA.COLUMNS
-    WHERE TABLE_SCHEMA = 'ES_ESC_GRC_PUBLISHED'
-      AND TABLE_NAME = 'C2S_AUTHORIZATION_PACKAGE_ALL'
-)
-SELECT COUNT(a.actual_column) OVER () AS Actual_Columns,
-       COUNT(e.pos) OVER () AS Expected_Fields,
-       SUM(CASE WHEN e.pos IS NOT NULL AND a.actual_column IS NOT NULL THEN 1 ELSE 0 END)
-           OVER () AS Mapped_Found,
-       e.sql_field, e.snowflake_field, a.actual_column, a.native_type,
-       CASE WHEN e.pos IS NULL THEN 'EXTRA'
-            WHEN a.actual_column IS NULL THEN 'MISSING'
-            ELSE 'PRESENT' END AS Column_Result
-FROM expected AS e
-FULL OUTER JOIN actual AS a ON a.actual_column = e.snowflake_field
-ORDER BY CASE WHEN e.pos IS NOT NULL AND a.actual_column IS NULL THEN 0
-              WHEN e.pos IS NOT NULL THEN 1 ELSE 2 END, e.pos, a.actual_column;
+    Sql = ReadCsv(SqlFile, "SQL Server", SqlDelimiter, SqlEncoding),
+    Sf = ReadCsv(SnowflakeFile, "Snowflake", SnowflakeDelimiter, SnowflakeEncoding),
+    SqlHeaders = List.Buffer(Table.ColumnNames(Sql)),
+    SfHeaders = List.Buffer(Table.ColumnNames(Sf)),
+    SfKey = Aliases[CONTENT_ID],
 
--- 2. Full row count and keys. Total_Rows should be the same on all three lines.
--- Total_Missing = database NULLs + empty/whitespace or literal NULL / backslash-N.
--- Duplicate count = populated rows beyond the first occurrence of each trimmed key.
--- SAP_ID is profiled separately; a repeat alone does not establish a business rule violation.
-WITH field_values AS (
-    SELECT field_name, raw_value
-    FROM (
-        SELECT TO_VARCHAR(ARCHER_CONTENT_AUTHORIZATION_PACKAGE_CONTENT_ID) AS "Content_ID",
-           TO_VARCHAR(SAP_ID_RTN) AS "SAP_ID_RTN",
-           TO_VARCHAR(SAP_ID) AS "SAP_ID"
-        FROM RTX_ENTERPRISESERVICES.ES_ESC_GRC_PUBLISHED.C2S_AUTHORIZATION_PACKAGE_ALL
-    ) AS p
-    UNPIVOT INCLUDE NULLS (raw_value FOR field_name IN ("Content_ID", "SAP_ID_RTN", "SAP_ID"))
-), cleaned AS (
-    SELECT field_name, raw_value, TRIM(raw_value, ' ' || CHR(9) || CHR(10) || CHR(13)) AS trimmed_value
-    FROM field_values
-), normalized AS (
-    SELECT field_name, raw_value,
-           CASE WHEN UPPER(trimmed_value) IN ('', 'NULL', CHR(92) || 'N') THEN NULL
-                ELSE trimmed_value END AS val
-    FROM cleaned
-), field_list AS (
-    SELECT 'Content_ID' AS field_name
-    UNION ALL SELECT 'SAP_ID_RTN' AS field_name
-    UNION ALL SELECT 'SAP_ID' AS field_name
-)
-SELECT f.field_name, COUNT(n.field_name) AS Total_Rows,
-       COUNT(n.field_name) - COUNT(n.raw_value) AS Database_Nulls,
-       COUNT(n.raw_value) - COUNT(n.val) AS Blank_Or_Marker_Rows,
-       COUNT(n.field_name) - COUNT(n.val) AS Total_Missing,
-       COUNT(DISTINCT n.val) AS Distinct_Populated,
-       COUNT(n.val) - COUNT(DISTINCT n.val) AS Extra_Duplicate_Rows
-FROM field_list AS f
-LEFT JOIN normalized AS n ON UPPER(f.field_name) = UPPER(n.field_name)
-GROUP BY f.field_name
-ORDER BY f.field_name;
+    // Classification never changes the raw value shown or used for field equality.
+    CellKind = (v as nullable text) as text =>
+        if v = null or v = "" then "Empty CSV cell"
+        else if Text.Trim(v) = "" then "Whitespace only"
+        else if List.Contains({"NULL", "\N"}, Text.Upper(Text.Trim(v), "en-US")) then "Null-like text"
+        else "Text",
+    Groups = (t as table, id as text, tag as text) as table =>
+        let
+            keyed = if not Table.HasColumns(t, id) then error (tag & ": required join header is missing: " & id)
+                else Table.SelectRows(t, each CellKind(Record.Field(_, id)) = "Text"),
+            grouped = Table.Group(keyed, {id}, {
+                {tag & "Count", each Table.RowCount(_), Int64.Type},
+                {tag & "Row", each if Table.RowCount(_) = 1 then _{0} else null, type nullable record}})
+        in
+            Table.RenameColumns(grouped, {{id, tag & "Key"}}),
+    Joined = Table.Buffer(Table.Join(Groups(Sql, "CONTENT_ID", "SQL"), {"SQLKey"},
+        Groups(Sf, SfKey, "SF"), {"SFKey"}, JoinKind.FullOuter)),
+    Keys = List.Buffer(Table.ToRecords(Joined)),
+    Pairs = List.Buffer(List.Select(Keys, each [SQLCount] = 1 and [SFCount] = 1)),
+    Paired = List.Count(Pairs),
+    Available = List.Buffer(List.Select(Map, each List.Contains(SqlHeaders, [Sql]) and List.Contains(SfHeaders, [Sf]))),
 
--- 3. Are the nine restored fields and continuous monitoring populated?
--- Count across every source row. Zero and 'No' count as values.
--- Matching populated counts do not establish that the values match on the same IDs.
-WITH field_values AS (
-    SELECT field_name, raw_value
-    FROM (
-        SELECT TO_VARCHAR(ALTERNATE_INFORMATION_SYSTEM_OWNER_ISO) AS "Alternate_Information_System_Owner_ISO",
-           TO_VARCHAR(ALTERNATE_INFORMATION_SYSTEM_OWNER_ISO_NAME_ONLY) AS "Alternate_Information_System_Owner_ISO_Name",
-           TO_VARCHAR(ALTERNATE_INFORMATION_SYSTEM_OWNER_ISO_ID_ONLY) AS "Alternate_Information_System_Owner_ISO_UID",
-           TO_VARCHAR(COUNT_OF_CONTROLS) AS "Count_of_Controls",
-           TO_VARCHAR(BASELINE_RECOMMENDATION) AS "Baseline_Recommendation",
-           TO_VARCHAR(CONTROL_SET_VERSION_NUMBER) AS "Control_Set_Version_Number",
-           TO_VARCHAR(STUB_ENTRY_RTN) AS "Stub_Entry_RTN",
-           TO_VARCHAR(SAP_INACTIVE) AS "SAP_Inactive",
-           TO_VARCHAR(AUTHORIZATION_PACKAGE_SOURCE) AS "Authorization_Package_Source",
-           TO_VARCHAR(IN_CONTINUOUS_MONITORING) AS "In_Continuous_Monitoring"
-        FROM RTX_ENTERPRISESERVICES.ES_ESC_GRC_PUBLISHED.C2S_AUTHORIZATION_PACKAGE_ALL
-    ) AS p
-    UNPIVOT INCLUDE NULLS (raw_value FOR field_name IN ("Alternate_Information_System_Owner_ISO", "Alternate_Information_System_Owner_ISO_Name", "Alternate_Information_System_Owner_ISO_UID", "Count_of_Controls", "Baseline_Recommendation", "Control_Set_Version_Number", "Stub_Entry_RTN", "SAP_Inactive", "Authorization_Package_Source", "In_Continuous_Monitoring"))
-), cleaned AS (
-    SELECT field_name, raw_value, TRIM(raw_value, ' ' || CHR(9) || CHR(10) || CHR(13)) AS trimmed_value
-    FROM field_values
-), normalized AS (
-    SELECT field_name, raw_value,
-           CASE WHEN UPPER(trimmed_value) IN ('', 'NULL', CHR(92) || 'N') THEN NULL
-                ELSE trimmed_value END AS val
-    FROM cleaned
-), field_list AS (
-    SELECT 'Alternate_Information_System_Owner_ISO' AS field_name
-    UNION ALL SELECT 'Alternate_Information_System_Owner_ISO_Name' AS field_name
-    UNION ALL SELECT 'Alternate_Information_System_Owner_ISO_UID' AS field_name
-    UNION ALL SELECT 'Count_of_Controls' AS field_name
-    UNION ALL SELECT 'Baseline_Recommendation' AS field_name
-    UNION ALL SELECT 'Control_Set_Version_Number' AS field_name
-    UNION ALL SELECT 'Stub_Entry_RTN' AS field_name
-    UNION ALL SELECT 'SAP_Inactive' AS field_name
-    UNION ALL SELECT 'Authorization_Package_Source' AS field_name
-    UNION ALL SELECT 'In_Continuous_Monitoring' AS field_name
-)
-SELECT f.field_name, COUNT(n.field_name) AS Total_Rows,
-       COUNT(n.field_name) - COUNT(n.raw_value) AS Database_Nulls,
-       COUNT(n.raw_value) - COUNT(n.val) AS Blank_Or_Marker_Rows,
-       COUNT(n.field_name) - COUNT(n.val) AS Total_Missing,
-       COUNT(n.val) AS Populated_Rows
-FROM field_list AS f
-LEFT JOIN normalized AS n ON UPPER(f.field_name) = UPPER(n.field_name)
-GROUP BY f.field_name
-ORDER BY f.field_name;
+    // One result table. SQL_Count and Snowflake_Count always refer to the Result on that row.
+    OutputType = type table [Section = text, Field = nullable text, Result = text, Content_ID = nullable text,
+        SQL_Value = nullable text, Snowflake_Value = nullable text, SQL_Count = nullable number,
+        Snowflake_Count = nullable number, Compared_IDs = nullable number, Differences = nullable number],
+    CountRow = (section as text, field as nullable text, result as text, left as nullable number, right as nullable number) as list =>
+        {section, field, result, null, null, null, left, right, null, null},
+    Summaries = {
+        CountRow("Summary", null, "Export rows", Table.RowCount(Sql), Table.RowCount(Sf)),
+        CountRow("Summary", null, "Required headers found (of " & Text.From(List.Count(Map)) & ")",
+            List.Count(List.Select(Map, each List.Contains(SqlHeaders, [Sql]))),
+            List.Count(List.Select(Map, each List.Contains(SfHeaders, [Sf])))),
+        CountRow("Summary", "CONTENT_ID", "IDs appearing in only one export",
+            List.Count(List.Select(Keys, each [SFCount] = null)), List.Count(List.Select(Keys, each [SQLCount] = null))),
+        {"Summary", "CONTENT_ID", "Unique shared IDs used for value comparisons", null, null, null, null, null, Paired, null}},
+    SchemaRows = List.Transform(List.Select(Map, each not List.Contains(SqlHeaders, [Sql]) or not List.Contains(SfHeaders, [Sf])),
+        (f) => {"Schema", f[Sql], "Required header missing", null,
+            if List.Contains(SqlHeaders, f[Sql]) then f[Sql] else "(missing) " & f[Sql],
+            if List.Contains(SfHeaders, f[Sf]) then f[Sf] else "(missing) " & f[Sf], null, null, null, null}),
+    KeyStats = (t as table, name as text) as record =>
+        if not Table.HasColumns(t, name) then [Missing = null, Repeats = null] else
+        let
+            ids = List.Buffer(Table.Column(t, name)),
+            usable = List.Buffer(List.Select(ids, each CellKind(_) = "Text"))
+        in [Missing = List.Count(ids) - List.Count(usable), Repeats = List.Count(usable) - List.Count(List.Distinct(usable))],
+    KeyCounts = List.Combine(List.Transform({"CONTENT_ID", "SAP_ID", "SAP_ID_RTN"}, (id) =>
+        let s = KeyStats(Sql, id), f = KeyStats(Sf, if id = "CONTENT_ID" then SfKey else id)
+        in {CountRow("Keys", id, "Empty, whitespace or null-like ID rows", s[Missing], f[Missing]),
+            CountRow("Keys", id, "Extra duplicate rows for populated IDs", s[Repeats], f[Repeats])})),
+    KeyIssues = List.Transform(List.Select(Keys, each [SQLCount] <> 1 or [SFCount] <> 1), (k) =>
+        {"ID detail", "CONTENT_ID",
+            Text.Combine(List.RemoveNulls({if k[SFCount] = null then "SQL only" else null,
+                if k[SQLCount] = null then "Snowflake only" else null,
+                if k[SQLCount] <> null and k[SQLCount] > 1 then "Duplicate SQL ID" else null,
+                if k[SFCount] <> null and k[SFCount] > 1 then "Duplicate Snowflake ID" else null}), " / "),
+            if k[SQLKey] <> null then k[SQLKey] else k[SFKey], null, null,
+            if k[SQLCount] = null then 0 else k[SQLCount], if k[SFCount] = null then 0 else k[SFCount], null, null}),
 
--- 4. Check the date range, missing dates and unreadable dates.
--- SQL Last_Updated is text. Check its source format/session date settings if a date is ambiguous.
--- A maximum is a record value. Confirm refresh time and time zone separately.
-WITH src AS (
-    SELECT
-        ARCHER_CONTENT_AUTHORIZATION_PACKAGE_LAST_UPDATED AS "Last_Updated",
-        ARCHER_CONTENT_AUTHORIZATION_PACKAGE_CONFIRMED_IN_ARCHER AS "ConfirmedInArcher",
-        ARCHER_CONTENT_AUTHORIZATION_PACKAGE_FIRST_PUBLISHED AS "First_Published",
-        ATOIATO_DATE AS "ATOIATO_Date",
-        ATOIATO_EXPIRATION_DATE AS "ATOIATO_Expiration_Date"
-    FROM RTX_ENTERPRISESERVICES.ES_ESC_GRC_PUBLISHED.C2S_AUTHORIZATION_PACKAGE_ALL
-)
-SELECT 'Last_Updated' AS Date_Field, COUNT(*) AS Total_Rows, COUNT(*) - COUNT("Last_Updated") AS Missing_Rows,
-       COUNT("Last_Updated") AS Readable_Rows, 0 AS Unreadable_Rows,
-       MIN("Last_Updated") AS Earliest_Value, MAX("Last_Updated") AS Latest_Value
-FROM src
-UNION ALL
-SELECT 'ConfirmedInArcher' AS Date_Field, COUNT(*) AS Total_Rows, COUNT(*) - COUNT("ConfirmedInArcher") AS Missing_Rows,
-       COUNT("ConfirmedInArcher") AS Readable_Rows, 0 AS Unreadable_Rows,
-       MIN("ConfirmedInArcher") AS Earliest_Value, MAX("ConfirmedInArcher") AS Latest_Value
-FROM src
-UNION ALL
-SELECT 'First_Published' AS Date_Field, COUNT(*) AS Total_Rows, COUNT(*) - COUNT("First_Published") AS Missing_Rows,
-       COUNT("First_Published") AS Readable_Rows, 0 AS Unreadable_Rows,
-       MIN("First_Published") AS Earliest_Value, MAX("First_Published") AS Latest_Value
-FROM src
-UNION ALL
-SELECT 'ATOIATO_Date' AS Date_Field, COUNT(*) AS Total_Rows, COUNT(*) - COUNT("ATOIATO_Date") AS Missing_Rows,
-       COUNT("ATOIATO_Date") AS Readable_Rows, 0 AS Unreadable_Rows,
-       MIN("ATOIATO_Date") AS Earliest_Value, MAX("ATOIATO_Date") AS Latest_Value
-FROM src
-UNION ALL
-SELECT 'ATOIATO_Expiration_Date' AS Date_Field, COUNT(*) AS Total_Rows, COUNT(*) - COUNT("ATOIATO_Expiration_Date") AS Missing_Rows,
-       COUNT("ATOIATO_Expiration_Date") AS Readable_Rows, 0 AS Unreadable_Rows,
-       MIN("ATOIATO_Expiration_Date") AS Earliest_Value, MAX("ATOIATO_Expiration_Date") AS Latest_Value
-FROM src
-ORDER BY Date_Field;
-
--- 5. Same IDs, same fields on both sides (small sample, based on the Dec 4 exports).
--- 866082 was shared with a package-name difference; 2216061 was SQL-only; 866850 was Snowflake-only.
--- Missing results here mean that source did not return the requested ID on this run.
-SELECT ARCHER_CONTENT_AUTHORIZATION_PACKAGE_CONTENT_ID AS Content_ID,
-       SAP_ID_RTN AS SAP_ID_RTN,
-       SAP_ID AS SAP_ID,
-       AUTHORIZATION_PACKAGE_NAME AS Authorization_Package_Name,
-       IN_CONTINUOUS_MONITORING AS In_Continuous_Monitoring,
-       COUNT_OF_CONTROLS AS Count_of_Controls,
-       BASELINE_RECOMMENDATION AS Baseline_Recommendation,
-       CONTROL_SET_VERSION_NUMBER AS Control_Set_Version_Number,
-       ARCHER_CONTENT_AUTHORIZATION_PACKAGE_LAST_UPDATED AS Last_Updated
-FROM RTX_ENTERPRISESERVICES.ES_ESC_GRC_PUBLISHED.C2S_AUTHORIZATION_PACKAGE_ALL
-WHERE ARCHER_CONTENT_AUTHORIZATION_PACKAGE_CONTENT_ID IN (866082, 2216061, 866850)
-ORDER BY ARCHER_CONTENT_AUTHORIZATION_PACKAGE_CONTENT_ID;
+    CompareField = (f as record) as record =>
+        let
+            sqlKinds = List.Buffer(List.Transform(Table.Column(Sql, f[Sql]), CellKind)),
+            sfKinds = List.Buffer(List.Transform(Table.Column(Sf, f[Sf]), CellKind)),
+            profile = List.Transform({"Empty CSV cell", "Whitespace only", "Null-like text"}, (kind) =>
+                CountRow("Field population", f[Sql], kind, List.Count(List.Select(sqlKinds, each _ = kind)),
+                    List.Count(List.Select(sfKinds, each _ = kind)))),
+            diffs = List.Buffer(List.RemoveNulls(List.Transform(Pairs, (p) =>
+                let l = Record.Field(p[SQLRow], f[Sql]), r = Record.Field(p[SFRow], f[Sf])
+                in if l = r then null else
+                    {"Value difference", f[Sql], "SQL: " & CellKind(l) & " / SF: " & CellKind(r),
+                        p[SQLKey], l, r, null, null, null, null}))),
+            summary = {"Field summary", f[Sql], if Paired = 0 then "No comparable IDs" else "Exact exported text",
+                null, null, null, null, null, Paired, List.Count(diffs)}
+        in [Summary = summary, Population = profile, Details = diffs],
+    Fields = List.Buffer(List.Transform(Available, CompareField)),
+    AllDifferences = List.Buffer(List.Combine(List.Transform(Fields, each [Details]))),
+    ChangedIDs = List.Count(List.Distinct(List.Transform(AllDifferences, each _{3}))),
+    Totals = {
+        {"Summary", null, "Shared IDs with an exact-text difference in comparable fields",
+            null, null, null, null, null, Paired, ChangedIDs},
+        {"Summary", null, "Differing field values on unique shared IDs",
+            null, null, null, null, null, Paired, List.Count(AllDifferences)}},
+    ResultRows = List.Combine({Summaries, Totals, SchemaRows, KeyCounts, List.Transform(Fields, each [Summary]),
+        List.Combine(List.Transform(Fields, each [Population])), KeyIssues, AllDifferences})
+in
+    Table.FromRows(ResultRows, OutputType)
